@@ -1,0 +1,475 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.flink.runtime.scheduler;
+
+import org.apache.flink.api.common.time.Time;
+import org.apache.flink.runtime.clusterframework.types.ResourceProfile;
+import org.apache.flink.runtime.clusterframework.types.SlotProfile;
+import org.apache.flink.runtime.executiongraph.ExecutionAttemptID;
+import org.apache.flink.runtime.executiongraph.ExecutionVertex;
+import org.apache.flink.runtime.jobmaster.LogicalSlot;
+import org.apache.flink.runtime.jobmaster.SlotRequestId;
+import org.apache.flink.runtime.jobmaster.slotpool.PhysicalSlot;
+import org.apache.flink.runtime.jobmaster.slotpool.PhysicalSlotProvider;
+import org.apache.flink.runtime.jobmaster.slotpool.PhysicalSlotRequest;
+import org.apache.flink.runtime.jobmaster.slotpool.PhysicalSlotRequestBulkChecker;
+import org.apache.flink.runtime.scheduler.SharedSlotProfileRetriever.SharedSlotProfileRetrieverFactory;
+import org.apache.flink.runtime.scheduler.strategy.ExecutionVertexID;
+import org.apache.flink.util.FlinkException;
+import org.apache.flink.util.Preconditions;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.function.Function;
+import java.util.stream.Collectors;
+
+import static org.apache.flink.util.Preconditions.checkNotNull;
+import static org.apache.flink.util.Preconditions.checkState;
+
+/**
+ * Allocates {@link LogicalSlot}s from physical shared slots.
+ *
+ * <p>The allocator maintains a shared slot for each {@link ExecutionSlotSharingGroup}. It allocates
+ * a physical slot for the shared slot and then allocates logical slots from it for scheduled tasks.
+ * The physical slot is lazily allocated for a shared slot, upon any hosted subtask asking for the
+ * shared slot. Each subsequent sharing subtask allocates a logical slot from the existing shared
+ * slot. The shared/physical slot can be released only if all the requested logical slots are
+ * released or canceled.
+ */
+/**
+ * @授课老师(微信): yi_locus
+ * email: 156184212@qq.com
+ * 从物理共享插槽中分配  LogicalSlot
+*/
+class SlotSharingExecutionSlotAllocator implements ExecutionSlotAllocator {
+    private static final Logger LOG =
+            LoggerFactory.getLogger(SlotSharingExecutionSlotAllocator.class);
+
+    private final PhysicalSlotProvider slotProvider;
+
+    private final boolean slotWillBeOccupiedIndefinitely;
+
+    private final SlotSharingStrategy slotSharingStrategy;
+
+    private final Map<ExecutionSlotSharingGroup, SharedSlot> sharedSlots;
+
+    private final SharedSlotProfileRetrieverFactory sharedSlotProfileRetrieverFactory;
+
+    private final PhysicalSlotRequestBulkChecker bulkChecker;
+
+    private final Time allocationTimeout;
+
+    private final Function<ExecutionVertexID, ResourceProfile> resourceProfileRetriever;
+
+    SlotSharingExecutionSlotAllocator(
+            PhysicalSlotProvider slotProvider,
+            boolean slotWillBeOccupiedIndefinitely,
+            SlotSharingStrategy slotSharingStrategy,
+            SharedSlotProfileRetrieverFactory sharedSlotProfileRetrieverFactory,
+            PhysicalSlotRequestBulkChecker bulkChecker,
+            Time allocationTimeout,
+            Function<ExecutionVertexID, ResourceProfile> resourceProfileRetriever) {
+        this.slotProvider = checkNotNull(slotProvider);
+        this.slotWillBeOccupiedIndefinitely = slotWillBeOccupiedIndefinitely;
+        this.slotSharingStrategy = checkNotNull(slotSharingStrategy);
+        this.sharedSlotProfileRetrieverFactory = checkNotNull(sharedSlotProfileRetrieverFactory);
+        this.bulkChecker = checkNotNull(bulkChecker);
+        this.allocationTimeout = checkNotNull(allocationTimeout);
+        this.resourceProfileRetriever = checkNotNull(resourceProfileRetriever);
+        this.sharedSlots = new IdentityHashMap<>();
+
+        this.slotProvider.disableBatchSlotRequestTimeoutCheck();
+    }
+    /**
+     * @授课老师(微信): yi_locus
+     * email: 156184212@qq.com
+     * 为Execution申请资源
+    */
+    @Override
+    public Map<ExecutionAttemptID, ExecutionSlotAssignment> allocateSlotsFor(
+            List<ExecutionAttemptID> executionAttemptIds) {
+        /** 创建一个HashMap，名为vertexIdToExecutionId，用于存储ExecutionVertexID到ExecutionAttemptID的映射。 */
+        final Map<ExecutionVertexID, ExecutionAttemptID> vertexIdToExecutionId = new HashMap<>();
+        /**
+         * List<ExecutionAttemptID> executionAttemptIds
+         * 将ExecutionVertexID和ExecutionAttemptID存入映射中
+         */
+        executionAttemptIds.forEach(
+                executionId ->
+                        vertexIdToExecutionId.put(executionId.getExecutionVertexId(), executionId));
+        /** 状态检查 vertexIdToExecutionId的大小与executionAttemptIds的大小相同 */
+        checkState(
+                vertexIdToExecutionId.size() == executionAttemptIds.size(),
+                "SlotSharingExecutionSlotAllocator does not support one execution vertex to have multiple concurrent executions");
+        /**
+         * 使用Java Stream API从executionAttemptIds列表中提取出所有的ExecutionVertexID，
+         * 并将它们收集到List<ExecutionVertexID>列表中
+         */
+        final List<ExecutionVertexID> vertexIds =
+                executionAttemptIds.stream()
+                        .map(ExecutionAttemptID::getExecutionVertexId)
+                        .collect(Collectors.toList());
+        /**
+         * todo allocateSlotsForVertices 基于顶点进行slot申请 返回值List<SlotExecutionVertexAssignment>
+         */
+        return allocateSlotsForVertices(vertexIds).stream()
+                .collect(
+                        /**
+                         * 构建Map<ExecutionAttemptID, ExecutionSlotAssignment> 结构
+                         * ExecutionAttemptID：ExecutionVertexID
+                         * ExecutionSlotAssignment：executionAttemptId，logicalSlotFuture
+                         */
+                        Collectors.toMap(
+                                vertexAssignment ->
+                                        vertexIdToExecutionId.get(
+                                                vertexAssignment.getExecutionVertexId()),
+                                vertexAssignment ->
+                                        new ExecutionSlotAssignment(
+                                                vertexIdToExecutionId.get(
+                                                        vertexAssignment.getExecutionVertexId()),
+                                                vertexAssignment.getLogicalSlotFuture())));
+    }
+
+    /**
+     * Creates logical {@link SlotExecutionVertexAssignment}s from physical shared slots.
+     *
+     * <p>The allocation has the following steps:
+     *
+     * <ol>
+     *   <li>Map the executions to {@link ExecutionSlotSharingGroup}s using {@link
+     *       SlotSharingStrategy}
+     *   <li>Check which {@link ExecutionSlotSharingGroup}s already have shared slot
+     *   <li>For all involved {@link ExecutionSlotSharingGroup}s which do not have a shared slot
+     *       yet:
+     *   <li>Create a {@link SlotProfile} future using {@link SharedSlotProfileRetriever} and then
+     *   <li>Allocate a physical slot from the {@link PhysicalSlotProvider}
+     *   <li>Create a shared slot based on the returned physical slot futures
+     *   <li>Allocate logical slot futures for the executions from all corresponding shared slots.
+     *   <li>If a physical slot request fails, associated logical slot requests are canceled within
+     *       the shared slot
+     *   <li>Generate {@link SlotExecutionVertexAssignment}s based on the logical slot futures and
+     *       returns the results.
+     * </ol>
+     *
+     * @param executionVertexIds Execution vertices to allocate slots for
+     */
+    /**
+     * @授课老师(微信): yi_locus
+     * email: 156184212@qq.com
+     * 为ExecutionVertex申请共享slot
+    */
+    private List<SlotExecutionVertexAssignment> allocateSlotsForVertices(
+            List<ExecutionVertexID> executionVertexIds) {
+        // 创建一个共享槽位配置检索器，用于从批量ID中创建
+        SharedSlotProfileRetriever sharedSlotProfileRetriever =
+                sharedSlotProfileRetrieverFactory.createFromBulk(new HashSet<>(executionVertexIds));
+        /**
+         * 使用Java Stream API将executionVertexIds列表中的每个ExecutionVertexID根据其共享槽位策略
+         * （slotSharingStrategy）的getExecutionSlotSharingGroup方法返回的ExecutionSlotSharingGroup进行分组。
+         * 总结：基于ExecutionSlotSharingGroup进行分组
+         */
+        // 根据共享槽位组对执行顶点ID进行分组
+        Map<ExecutionSlotSharingGroup, List<ExecutionVertexID>> executionsByGroup =
+                executionVertexIds.stream()
+                        .collect(
+                                Collectors.groupingBy(
+                                        slotSharingStrategy::getExecutionSlotSharingGroup));
+        // 初始化一个空的槽位映射，用于存储已分配的共享槽位
+        Map<ExecutionSlotSharingGroup, SharedSlot> slots = new HashMap<>(executionsByGroup.size());
+        // 尝试为已存在的共享组分配Slot
+        Set<ExecutionSlotSharingGroup> groupsToAssign = new HashSet<>(executionsByGroup.keySet());
+        /** todo 第一次启动没有 尝试分配已存在的共享Slot */
+        Map<ExecutionSlotSharingGroup, SharedSlot> assignedSlots =
+                tryAssignExistingSharedSlots(groupsToAssign);
+        // 将已分配的槽位加入总的槽位映射
+        slots.putAll(assignedSlots);
+        /** 并从groupsToAssign集合中移除已分配的组。 */
+        groupsToAssign.removeAll(assignedSlots.keySet());
+        // 如果还有未分配的组
+        if (!groupsToAssign.isEmpty()) {
+            // todo 分配新的 为剩余的组分配新的共享Slot
+            Map<ExecutionSlotSharingGroup, SharedSlot> allocatedSlots =
+                    allocateSharedSlots(groupsToAssign, sharedSlotProfileRetriever);
+            // 将新分配的槽位加入总的槽位映射
+            slots.putAll(allocatedSlots);
+            // 移除已分配槽位的组
+            groupsToAssign.removeAll(allocatedSlots.keySet());
+            // 检查是否所有组都已分配槽位
+            Preconditions.checkState(groupsToAssign.isEmpty());
+        }
+        /**
+         * 获取所有组的共享Slot后，将Slot分配给这些共享槽位。
+         * 结果是Map<ExecutionVertexID, SlotExecutionVertexAssignment>映射，
+         * 其中键是ExecutionVertexID，值是对应的SlotExecutionVertexAssignment。
+         */
+        // 从共享Slot中为执行顶点分配逻辑Slot
+        Map<ExecutionVertexID, SlotExecutionVertexAssignment> assignments =
+                allocateLogicalSlotsFromSharedSlots(slots, executionsByGroup);
+
+        // we need to pass the slots map to the createBulk method instead of using the allocator's
+        // 'sharedSlots'
+        // because if any physical slots have already failed, their shared slots have been removed
+        // from the allocator's 'sharedSlots' by failed logical slots.
+        /**
+         * 创建一个SharingPhysicalSlotRequestBulk对象，它表示一个请求，用于请求物理资源以支持这些共享槽位。
+         */
+        // 创建批量请求，这里需要使用slots映射而不是分配器的'sharedSlots'
+        // 因为如果任何物理槽位已经失败，它们的共享槽位已经从分配器的'sharedSlots'中被逻辑槽位失败的情况移除了
+        SharingPhysicalSlotRequestBulk bulk = createBulk(slots, executionsByGroup);
+        // 安排对批量请求的待处理请求超时检查
+        bulkChecker.schedulePendingRequestBulkTimeoutCheck(bulk, allocationTimeout);
+        // 返回分配给每个执行顶点的槽位分配列表
+        return executionVertexIds.stream().map(assignments::get).collect(Collectors.toList());
+    }
+
+    @Override
+    public void cancel(ExecutionAttemptID executionAttemptId) {
+        cancelLogicalSlotRequest(executionAttemptId.getExecutionVertexId(), null);
+    }
+
+    private void cancelLogicalSlotRequest(ExecutionVertexID executionVertexId, Throwable cause) {
+        ExecutionSlotSharingGroup executionSlotSharingGroup =
+                slotSharingStrategy.getExecutionSlotSharingGroup(executionVertexId);
+        checkNotNull(
+                executionSlotSharingGroup,
+                "There is no ExecutionSlotSharingGroup for ExecutionVertexID " + executionVertexId);
+        SharedSlot slot = sharedSlots.get(executionSlotSharingGroup);
+        if (slot != null) {
+            slot.cancelLogicalSlotRequest(executionVertexId, cause);
+        } else {
+            LOG.debug(
+                    "There is no SharedSlot for ExecutionSlotSharingGroup of ExecutionVertexID {}",
+                    executionVertexId);
+        }
+    }
+
+    private static Map<ExecutionVertexID, SlotExecutionVertexAssignment>
+            allocateLogicalSlotsFromSharedSlots(
+                    Map<ExecutionSlotSharingGroup, SharedSlot> slots,
+                    Map<ExecutionSlotSharingGroup, List<ExecutionVertexID>> executionsByGroup) {
+
+        Map<ExecutionVertexID, SlotExecutionVertexAssignment> assignments = new HashMap<>();
+
+        for (Map.Entry<ExecutionSlotSharingGroup, List<ExecutionVertexID>> entry :
+                executionsByGroup.entrySet()) {
+            ExecutionSlotSharingGroup group = entry.getKey();
+            List<ExecutionVertexID> executionIds = entry.getValue();
+
+            for (ExecutionVertexID executionId : executionIds) {
+                CompletableFuture<LogicalSlot> logicalSlotFuture =
+                        slots.get(group).allocateLogicalSlot(executionId);
+                SlotExecutionVertexAssignment assignment =
+                        new SlotExecutionVertexAssignment(executionId, logicalSlotFuture);
+                assignments.put(executionId, assignment);
+            }
+        }
+
+        return assignments;
+    }
+
+    private Map<ExecutionSlotSharingGroup, SharedSlot> tryAssignExistingSharedSlots(
+            Set<ExecutionSlotSharingGroup> executionSlotSharingGroups) {
+        Map<ExecutionSlotSharingGroup, SharedSlot> assignedSlots =
+                new HashMap<>(executionSlotSharingGroups.size());
+        for (ExecutionSlotSharingGroup group : executionSlotSharingGroups) {
+            SharedSlot sharedSlot = sharedSlots.get(group);
+            if (sharedSlot != null) {
+                assignedSlots.put(group, sharedSlot);
+            }
+        }
+        return assignedSlots;
+    }
+    /**
+     * @授课老师(微信): yi_locus
+     * email: 156184212@qq.com
+     * 给定的 ExecutionSlotSharingGroup 集合分配共享槽位（SharedSlot）
+     * 方法接受两个参数：一个 ExecutionSlotSharingGroup 的集合 executionSlotSharingGroups 和一个 SharedSlotProfileRetriever 类型的 sharedSlotProfileRetriever。
+     * 方法返回一个 Map<ExecutionSlotSharingGroup, SharedSlot>，
+     *  为给定的执行槽共享组分配共享槽。
+     * @param executionSlotSharingGroups 执行槽共享组的集合
+     * @param sharedSlotProfileRetriever 共享槽配置文件检索器
+     * @return 分配好的共享槽的映射关系，键为执行槽共享组，值为对应的共享槽
+    */
+    private Map<ExecutionSlotSharingGroup, SharedSlot> allocateSharedSlots(
+            Set<ExecutionSlotSharingGroup> executionSlotSharingGroups,
+            SharedSlotProfileRetriever sharedSlotProfileRetriever) {
+        // 存储物理槽请求的列表
+        List<PhysicalSlotRequest> slotRequests = new ArrayList<>();
+        // 存储已分配的共享槽的映射关系，键为执行槽共享组，值为对应的共享槽
+        Map<ExecutionSlotSharingGroup, SharedSlot> allocatedSlots = new HashMap<>();
+        // 存储物理槽请求ID到执行槽共享组的映射关系
+        Map<SlotRequestId, ExecutionSlotSharingGroup> requestToGroup = new HashMap<>();
+        // 存储物理槽请求ID到物理资源配置文件的映射关系
+        Map<SlotRequestId, ResourceProfile> requestToPhysicalResources = new HashMap<>();
+        // 遍历每个执行槽共享组
+        for (ExecutionSlotSharingGroup group : executionSlotSharingGroups) {
+            // 创建一个新的物理槽请求ID
+            SlotRequestId physicalSlotRequestId = new SlotRequestId();
+            // 根据执行槽共享组获取物理槽的资源配置文件
+            ResourceProfile physicalSlotResourceProfile = getPhysicalSlotResourceProfile(group);
+            // 获取该执行槽共享组对应的槽配置文件
+            SlotProfile slotProfile =
+                    sharedSlotProfileRetriever.getSlotProfile(group, physicalSlotResourceProfile);
+            // 创建一个新的物理槽请求
+            PhysicalSlotRequest request =
+                    new PhysicalSlotRequest(
+                            physicalSlotRequestId, slotProfile, slotWillBeOccupiedIndefinitely);
+            // 将物理槽请求添加到列表中
+            slotRequests.add(request);
+            // 将物理槽请求ID映射到对应的执行槽共享组
+            requestToGroup.put(physicalSlotRequestId, group);
+            // 将物理槽请求ID映射到对应的物理资源配置文件
+            requestToPhysicalResources.put(physicalSlotRequestId, physicalSlotResourceProfile);
+        }
+        // todo 调用slotProvider分配物理槽，并获取分配结果（异步操作）
+        Map<SlotRequestId, CompletableFuture<PhysicalSlotRequest.Result>> allocateResult =
+                slotProvider.allocatePhysicalSlots(slotRequests);
+        // 遍历分配结果，对每个分配结果进行处理
+        allocateResult.forEach(
+                (slotRequestId, resultCompletableFuture) -> {
+                    // 获取对应的执行槽共享组
+                    ExecutionSlotSharingGroup group = requestToGroup.get(slotRequestId);
+                    // 将异步结果转换为PhysicalSlot的CompletableFuture
+                    CompletableFuture<PhysicalSlot> physicalSlotFuture =
+                            resultCompletableFuture.thenApply(
+                                    /**
+                                     * CompletableFuture 将在 resultCompletableFuture 完成时执行，
+                                     * 并应用 PhysicalSlotRequest.Result::getPhysicalSlot 方法来获取实际的
+                                     * PhysicalSlot。
+                                     */
+                                    PhysicalSlotRequest.Result::getPhysicalSlot);
+                    // 创建一个新的共享槽
+                    SharedSlot slot =
+                            new SharedSlot(
+                                    slotRequestId,
+                                    requestToPhysicalResources.get(slotRequestId),
+                                    group,
+                                    physicalSlotFuture,
+                                    slotWillBeOccupiedIndefinitely,
+                                    // 释放共享槽的回调函数
+                                    this::releaseSharedSlot);
+                    // 将共享槽添加到已分配的共享槽映射关系中
+                    allocatedSlots.put(group, slot);
+                    // 检查是否已存在相同的执行槽共享组的共享槽（理论上不应该存在）
+                    Preconditions.checkState(!sharedSlots.containsKey(group));
+                    // 假设sharedSlots是类的某个成员变量，用于存储所有共享槽
+                    sharedSlots.put(group, slot);
+                });
+        // 返回已分配的共享槽的映射关系
+        return allocatedSlots;
+    }
+
+    private void releaseSharedSlot(ExecutionSlotSharingGroup executionSlotSharingGroup) {
+        SharedSlot slot = sharedSlots.remove(executionSlotSharingGroup);
+        Preconditions.checkNotNull(slot);
+        Preconditions.checkState(
+                slot.isEmpty(),
+                "Trying to remove a shared slot with physical request id %s which has assigned logical slots",
+                slot.getPhysicalSlotRequestId());
+        slotProvider.cancelSlotRequest(
+                slot.getPhysicalSlotRequestId(),
+                new FlinkException(
+                        "Slot is being returned from SlotSharingExecutionSlotAllocator."));
+    }
+
+    private ResourceProfile getPhysicalSlotResourceProfile(
+            ExecutionSlotSharingGroup executionSlotSharingGroup) {
+        if (!executionSlotSharingGroup.getResourceProfile().equals(ResourceProfile.UNKNOWN)) {
+            return executionSlotSharingGroup.getResourceProfile();
+        } else {
+            return executionSlotSharingGroup.getExecutionVertexIds().stream()
+                    .reduce(
+                            ResourceProfile.ZERO,
+                            (r, e) -> r.merge(resourceProfileRetriever.apply(e)),
+                            ResourceProfile::merge);
+        }
+    }
+
+    private SharingPhysicalSlotRequestBulk createBulk(
+            Map<ExecutionSlotSharingGroup, SharedSlot> slots,
+            Map<ExecutionSlotSharingGroup, List<ExecutionVertexID>> executions) {
+        Map<ExecutionSlotSharingGroup, ResourceProfile> pendingRequests =
+                executions.keySet().stream()
+                        .collect(
+                                Collectors.toMap(
+                                        group -> group,
+                                        group ->
+                                                slots.get(group).getPhysicalSlotResourceProfile()));
+        SharingPhysicalSlotRequestBulk bulk =
+                new SharingPhysicalSlotRequestBulk(
+                        executions, pendingRequests, this::cancelLogicalSlotRequest);
+        registerPhysicalSlotRequestBulkCallbacks(slots, executions.keySet(), bulk);
+        return bulk;
+    }
+
+    private static void registerPhysicalSlotRequestBulkCallbacks(
+            Map<ExecutionSlotSharingGroup, SharedSlot> slots,
+            Iterable<ExecutionSlotSharingGroup> executions,
+            SharingPhysicalSlotRequestBulk bulk) {
+        for (ExecutionSlotSharingGroup group : executions) {
+            CompletableFuture<PhysicalSlot> slotContextFuture =
+                    slots.get(group).getSlotContextFuture();
+            slotContextFuture.thenAccept(
+                    physicalSlot -> bulk.markFulfilled(group, physicalSlot.getAllocationId()));
+            slotContextFuture.exceptionally(
+                    t -> {
+                        // clear the bulk to stop the fulfillability check
+                        bulk.clearPendingRequests();
+                        return null;
+                    });
+        }
+    }
+
+    /** The slot assignment for an {@link ExecutionVertex}. */
+    /**
+     * @授课老师(微信): yi_locus
+     * email: 156184212@qq.com
+     * 为 ExecutionVertex 对应的Slot分配
+    */
+    private static class SlotExecutionVertexAssignment {
+
+        private final ExecutionVertexID executionVertexId;
+
+        private final CompletableFuture<LogicalSlot> logicalSlotFuture;
+
+        SlotExecutionVertexAssignment(
+                ExecutionVertexID executionVertexId,
+                CompletableFuture<LogicalSlot> logicalSlotFuture) {
+            this.executionVertexId = checkNotNull(executionVertexId);
+            this.logicalSlotFuture = checkNotNull(logicalSlotFuture);
+        }
+
+        ExecutionVertexID getExecutionVertexId() {
+            return executionVertexId;
+        }
+
+        CompletableFuture<LogicalSlot> getLogicalSlotFuture() {
+            return logicalSlotFuture;
+        }
+    }
+}
